@@ -8,6 +8,10 @@ from langgraph.graph import StateGraph, MessagesState, START
 from langgraph.prebuilt import ToolNode, tools_condition
 from functools import lru_cache
 
+from config import get_settings
+
+ai_settings = get_settings()
+
 @lru_cache()
 def init_llm(model_name: str, base_url: str, api_key: str="EMPTY", temperature: float=0.1) -> ChatOpenAI:
     """
@@ -35,7 +39,7 @@ def get_mcp_client() -> MultiServerMCPClient:
     {
         "goat_mcp": {
             "transport": "http",
-            "url": "http://localhost:8100/mcp",
+            "url": ai_settings.mcp_url,
         }
     }
     )

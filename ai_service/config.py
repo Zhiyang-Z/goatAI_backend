@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     # model configs
     model_name: str
     base_url: str
+    mcp_url: str
     api_key: str
     temperature: float
 
