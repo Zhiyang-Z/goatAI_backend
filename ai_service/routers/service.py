@@ -45,7 +45,7 @@ def get_mcp_client() -> MultiServerMCPClient:
     )
     return client
 
-def get_react_agent(llm, tools):
+def get_react_agent(llm, tools, ckp, store=None):
     agent = llm.bind_tools(tools)
     # return create_agent(llm, tools, middleware=middleware)
     async def agent_node(state: MessagesState):
@@ -69,5 +69,5 @@ def get_react_agent(llm, tools):
     builder.add_edge("tools", "after_tools")
     builder.add_edge("after_tools", "agent")
 
-    agent_workflow = builder.compile()
+    agent_workflow = builder.compile(checkpointer=ckp, store=store)
     return agent_workflow
