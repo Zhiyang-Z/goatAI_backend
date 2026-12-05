@@ -1,9 +1,12 @@
 import json
+import logging
 import socketio
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, AIMessageChunk, AIMessage
 from langchain.agents.middleware import AgentMiddleware
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langchain_core.tools import tool
+from langgraph.types import interrupt
 from langfuse.langchain import CallbackHandler
 from langfuse import propagate_attributes
 from langfuse import observe
@@ -16,6 +19,7 @@ if TYPE_CHECKING:
 
 # init essentials
 ai_settings = get_settings()
+# logger = logging.getLogger(__name__)
 llm = init_llm(ai_settings.model_name, ai_settings.base_url, ai_settings.api_key, ai_settings.temperature)
 client = get_mcp_client()
 mem_checkpointer = InMemorySaver()
@@ -28,6 +32,29 @@ ai_chat_sio = socketio.AsyncServer(
     async_mode="asgi",
     cors_allowed_origins="*",
 )
+
+
+class TracingAsyncPostgresSaver(AsyncPostgresSaver):
+    """Log the thread_id passed to each checkpoint write while diagnosing IDs."""
+
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        thread_id = config.get("configurable", {}).get("thread_id")
+        if isinstance(thread_id, bytes):
+            # logger.warning("decoding checkpoint thread_id bytes: %r", thread_id)
+            thread_id = thread_id.decode("utf-8")
+            config = {
+                **config,
+                "configurable": {
+                    **config["configurable"],
+                    "thread_id": thread_id,
+                },
+            }
+        # logger.warning(
+        #     "checkpoint aput thread_id=%r type=%s",
+        #     thread_id,
+        #     type(thread_id).__name__,
+        # )
+        return await super().aput(config, checkpoint, metadata, new_versions)
 
 def tool_message_text(message: ToolMessage) -> str:
     """Plain-text form of a tool's result for display.
@@ -47,12 +74,29 @@ def tool_message_text(message: ToolMessage) -> str:
 
 @observe(name="exec_agent_workflow")
 async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_history):
+    # thread_id = config.get("configurable", {}).get("thread_id")
+    # logger.warning(
+    #     "astream thread_id=%r type=%s",
+    #     thread_id,
+    #     type(thread_id).__name__,
+    # )
     async for mode, payload in agent_workflow.astream(
                                                 {"messages": msg_with_history},
                                                 config=config,                                                      
                                                 stream_mode=["messages", "updates"],
                                                 durability="exit"):
-        if mode == "updates" and "agent" in payload:
+        if mode == "updates" and "__interrupt__" in payload:
+            # payload["__interrupt__"] is a tuple of Interrupt objects
+            interrupt_item = payload["__interrupt__"][0]
+            await ai_chat_sio.emit(
+                "user_input_required",
+                {
+                    "interrupt_id": getattr(interrupt_item, "id", None),
+                    "payload": interrupt_item.value,
+                },
+                to=socket_id,
+            )
+        elif mode == "updates" and "agent" in payload:
             # message, _meta = payload
             # if isinstance(message, AIMessageChunk) and message.content:
             #     await ai_chat_sio.emit("llm_response", {"content_chunk": message.content}, to=socket_id)
@@ -85,9 +129,14 @@ async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_histor
 async def chat_message(socket_id, data):
     session_id, msg = data['session_id'], data['msg']
     tools = await client.get_tools()
-    async with AsyncPostgresSaver.from_conn_string(ai_settings.database_url) as checkpointer:
+    async with TracingAsyncPostgresSaver.from_conn_string(ai_settings.database_url) as checkpointer:
         agent_workflow = get_react_agent(llm, tools, checkpointer, store=None)
         # print(agent.get_graph().draw_ascii())
+        # logger.warning(
+        #     "chat_message session_id=%r type=%s",
+        #     session_id,
+        #     type(session_id).__name__,
+        # )
         config = {"configurable": {"thread_id": session_id}, "callbacks": [langfuse_handler]}
         snapshot = await agent_workflow.aget_state(config)
         history = snapshot.values.get("messages", None)

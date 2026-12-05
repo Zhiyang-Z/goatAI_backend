@@ -54,7 +54,6 @@ def get_react_agent(llm, tools, ckp, store=None):
     def after_tools(state: MessagesState):
         return {
             "messages": [
-                *state["messages"],
                 SystemMessage("Please use more tool calls to fetch resources, if you think the current external information is insufficient.")
             ]
         }
