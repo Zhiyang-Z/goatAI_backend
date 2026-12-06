@@ -6,7 +6,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langchain_core.tools import tool
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 from langfuse.langchain import CallbackHandler
 from langfuse import propagate_attributes
 from langfuse import observe
@@ -72,8 +72,25 @@ def tool_message_text(message: ToolMessage) -> str:
         if isinstance(message.artifact, dict) else None
     return json.dumps(structured) if structured is not None else ""
 
+@tool
+def query_for_info(questions: list[dict]) -> str:
+    """Ask the user multiple clarifying questions in one turn when details are missing.
+
+    Each item in `questions` should have:
+    - `field`: short key name (e.g., "major", "goal", "schedule")
+    - `question`: clear prompt for the user
+    """
+    answers = interrupt(
+        {
+            "type": "query_more_info",
+            "questions": questions,
+        }
+    )
+    # On resume, `answers` is whatever you pass to Command(resume=answers)
+    return str(answers)
+
 @observe(name="exec_agent_workflow")
-async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_history):
+async def exec_agent_workflow(socket_id, agent_workflow, config, input_value):
     # thread_id = config.get("configurable", {}).get("thread_id")
     # logger.warning(
     #     "astream thread_id=%r type=%s",
@@ -81,7 +98,7 @@ async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_histor
     #     type(thread_id).__name__,
     # )
     async for mode, payload in agent_workflow.astream(
-                                                {"messages": msg_with_history},
+                                                input_value,
                                                 config=config,                                                      
                                                 stream_mode=["messages", "updates"],
                                                 durability="exit"):
@@ -91,6 +108,7 @@ async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_histor
             await ai_chat_sio.emit(
                 "user_input_required",
                 {
+                    "session_id": config["configurable"]["thread_id"],
                     "interrupt_id": getattr(interrupt_item, "id", None),
                     "payload": interrupt_item.value,
                 },
@@ -128,8 +146,9 @@ async def exec_agent_workflow(socket_id, agent_workflow, config, msg_with_histor
 @ai_chat_sio.event
 async def chat_message(socket_id, data):
     session_id, msg = data['session_id'], data['msg']
-    tools = await client.get_tools()
     async with TracingAsyncPostgresSaver.from_conn_string(ai_settings.database_url) as checkpointer:
+        tools = await client.get_tools()
+        tools.append(query_for_info)
         agent_workflow = get_react_agent(llm, tools, checkpointer, store=None)
         # print(agent.get_graph().draw_ascii())
         # logger.warning(
@@ -146,13 +165,33 @@ every majors. You are given all kinds of resources to assist students to answer 
 You should use tools to look up resources, including faculty list, courses requirement, etc. \
 Sometimes, you may need to check multiple resources and the doc title may not explicitly contain the answer to students' questions. \
 Please answer students' questions based on the resources you found and keep your answers concise. If you cannot find any relevant resources, \
-you SHOULDN'T make up anything, ONLY use the information provided, Don't do any assumptions. \
+you SHOULDN'T make up anything, ONLY use the information provided, Don't do any assumptions, and for reliability, Please list the sources you used after each conclusion. \
 To aoid confusion, you should ALWAYS ask students' base info, but only necessary info, before answering their questions. \
 If you receive questions unrelated to academic policies and procedures, you should politely decline to answer and suggest students to contact the relevant department for assistance."),
             HumanMessage(msg),
         ] if history is None else [*history, HumanMessage(msg)]
         # start to run the agent workflow and stream the results back to the client
         with propagate_attributes(trace_name="goatAI", session_id=session_id):
-            state = await exec_agent_workflow(socket_id, agent_workflow, config, msg_with_history)
-    # return the state for websocket.
-    return {"done": True}
+            await exec_agent_workflow(socket_id, agent_workflow, config, {"messages": msg_with_history})
+        snapshot = await agent_workflow.aget_state(config)
+    return {"done": not bool(snapshot.next), "paused": bool(snapshot.next)}
+
+
+@ai_chat_sio.event
+async def resume_agent(socket_id, data):
+    session_id, answers = data.get("session_id"), data.get("answers")
+    if not session_id or not isinstance(answers, dict):
+        return {"done": False, "error": "A session and answer map are required."}
+
+    async with TracingAsyncPostgresSaver.from_conn_string(ai_settings.database_url) as checkpointer:
+        tools = await client.get_tools()
+        tools.append(query_for_info)
+        agent_workflow = get_react_agent(llm, tools, checkpointer, store=None)
+        config = {"configurable": {"thread_id": session_id}, "callbacks": [langfuse_handler]}
+        snapshot = await agent_workflow.aget_state(config)
+        if not snapshot.next:
+            return {"done": False, "error": "This conversation is not waiting for answers."}
+        with propagate_attributes(trace_name="goatAI", session_id=session_id):
+            await exec_agent_workflow(socket_id, agent_workflow, config, Command(resume=answers))
+        snapshot = await agent_workflow.aget_state(config)
+    return {"done": not bool(snapshot.next), "paused": bool(snapshot.next)}
